@@ -6,7 +6,7 @@ Requirements:   pip install pygame python-chess
 Run:            python morale_chess_gui.py
 
 Mouse:  click a piece, then click a highlighted square.
-Keys:   N new game   ESC quit
+Keys:   U undo   F flip board   N new game   ESC quit
 """
 
 import sys
@@ -189,13 +189,15 @@ class App:
                     surf, (int(surf.get_width() * 0.9), int(surf.get_height() * 0.9)))
 
     def _make_buttons(self):
+        self.btn_undo = Button((662, 604, 100, 36), "Undo (U)")
+        self.btn_flip = Button((772, 604, 100, 36), "Flip (F)")
         self.btn_new = Button((882, 604, 100, 36), "New (N)")
 
     # ---- game flow -----------------------------------------------------------
     def start_game(self):
         self.game = Game()
         self.sel, self.targets = None, {}
-        self.log, self.anim, self.effects = [], None, []
+        self.log, self.anim, self.effects, self.promo = [], None, [], None
         self.add_log("New game. White to move.", MUTED)
 
     @property
@@ -242,6 +244,14 @@ class App:
         if g.board.is_check() and not g.board.is_checkmate():
             self.flash("Check!", (255, 120, 100), 1.8)
 
+    def undo(self):
+        if not self.game.board.move_stack:
+            return
+        self.game.pop()
+        self.deselect()
+        self.promo, self.anim = None, None
+        self.add_log("Move taken back.", MUTED)
+
     # ---- per-frame update ----------------------------------------
     def update(self):
         now = time.time()
@@ -264,8 +274,16 @@ class App:
 
     # ---- input -------------------------------------------------------------------
     def on_click(self, pos):
+        if self.btn_undo.hit(pos):
+            return self.undo()
+        if self.btn_flip.hit(pos):
+            self.flip = not self.flip
+            return
         if self.btn_new.hit(pos):
             self.start_game()
+            return
+        if self.promo:
+            self.click_promo(pos)
             return
         sq = self.sq_at(pos)
         if sq is not None:
@@ -277,8 +295,10 @@ class App:
             return
         if self.sel is not None and sq in self.targets:
             mvs = self.targets[sq]
-            # a pawn reaching the last rank becomes a queen (a picker comes later)
-            self.play_move(next(mv for mv in mvs if mv.promotion in (None, chess.QUEEN)))
+            if len(mvs) > 1:
+                self.promo = mvs
+            else:
+                self.play_move(mvs[0])
             return
         piece = b.piece_at(sq)
         if piece and piece.color == b.turn:
@@ -286,8 +306,25 @@ class App:
         else:
             self.deselect()
 
+    def promo_rects(self):
+        x0 = BX + 4 * SQ - 2 * 90
+        return [(pygame.Rect(x0 + i * 90, BY + 4 * SQ - 45, 84, 90), mv)
+                for i, mv in enumerate(sorted(self.promo, key=lambda m: -m.promotion))]
+
+    def click_promo(self, pos):
+        for rect, mv in self.promo_rects():
+            if rect.collidepoint(pos):
+                self.promo = None
+                self.play_move(mv)
+                return
+        self.promo = None
+
     def on_key(self, key):
-        if key == pygame.K_n:
+        if key == pygame.K_u:
+            self.undo()
+        elif key == pygame.K_f:
+            self.flip = not self.flip
+        elif key == pygame.K_n:
             self.start_game()
         elif key == pygame.K_ESCAPE:
             pygame.quit()
@@ -306,7 +343,9 @@ class App:
         self.screen.fill(BG)
         self.draw_board()
         self.draw_panel(mouse)
-        if self.over:
+        if self.promo:
+            self.draw_promo()
+        elif self.over:
             self.draw_over()
         pygame.display.flip()
 
@@ -382,12 +421,23 @@ class App:
         glyph = self.glyphs[(piece.color, piece.piece_type)]
         self.screen.blit(glyph, glyph.get_rect(center=(x + SQ / 2, y + SQ / 2 - 3)))
 
+    def draw_promo(self):
+        ov = pygame.Surface((8 * SQ, 8 * SQ), pygame.SRCALPHA)
+        ov.fill((0, 0, 0, 150))
+        self.screen.blit(ov, (BX, BY))
+        self.text("Promote to:", self.f_h, TEXT, (BX + 4 * SQ, BY + 4 * SQ - 70), "midbottom")
+        mouse = pygame.mouse.get_pos()
+        for rect, mv in self.promo_rects():
+            pygame.draw.rect(self.screen, (92, 88, 82) if rect.collidepoint(mouse) else PANEL2, rect, border_radius=10)
+            gl = self.glyph_big[(self.game.board.turn, mv.promotion)]
+            self.screen.blit(gl, gl.get_rect(center=rect.center))
+
     def draw_over(self):
         ov = pygame.Surface((8 * SQ, 120), pygame.SRCALPHA)
         ov.fill((0, 0, 0, 175))
         self.screen.blit(ov, (BX, BY + 4 * SQ - 60))
         self.text(game_result(self.game.board), self.f_title, TEXT, (BX + 4 * SQ, BY + 4 * SQ - 18), "center")
-        self.text("N: new game", self.f_body, MUTED, (BX + 4 * SQ, BY + 4 * SQ + 26), "center")
+        self.text("N: new game    U: undo", self.f_body, MUTED, (BX + 4 * SQ, BY + 4 * SQ + 26), "center")
 
     # ---- side panel ----------------------------------------------------------------------
     def draw_panel(self, mouse):
@@ -421,7 +471,9 @@ class App:
             self.text(ln, self.f_small, col, (x0, yy))
             yy += 16
 
-        self.btn_new.draw(s, self.f_small, mouse)
+        for btn in (self.btn_undo, self.btn_flip, self.btn_new):
+            btn.enabled = not (btn is self.btn_undo and not b.move_stack)
+            btn.draw(s, self.f_small, mouse)
 
     # ---- main loop -------------------------------------------------------------------------
     def run(self):

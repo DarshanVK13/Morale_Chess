@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-Chess (GUI), two players on one screen
-======================================
+Chess (GUI) vs Computer
+=======================
 Requirements:   pip install pygame python-chess
 Run:            python morale_chess_gui.py
 
 Mouse:  click a piece, then click a highlighted square.
-Keys:   U undo   F flip board   N new game   ESC quit
+Keys:   U undo   F flip board   M menu   N new game   ESC menu / quit
 """
 
+import random
 import sys
+import threading
 import time
 
 try:
@@ -67,6 +69,111 @@ class Game:
 
 def describe(board, move):
     return board.san(move)
+
+
+PIECE_VALUES = {chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
+                chess.ROOK: 500, chess.QUEEN: 900, chess.KING: 0}
+PAWN_TABLE = [0, 0, 0, 0, 0, 0, 0, 0, 50, 50, 50, 50, 50, 50, 50, 50, 10, 10, 20, 30, 30, 20, 10, 10,
+              5, 5, 10, 25, 25, 10, 5, 5, 0, 0, 0, 20, 20, 0, 0, 0, 5, -5, -10, 0, 0, -10, -5, 5,
+              5, 10, 10, -20, -20, 10, 10, 5, 0, 0, 0, 0, 0, 0, 0, 0]
+KNIGHT_TABLE = [-50, -40, -30, -30, -30, -30, -40, -50, -40, -20, 0, 0, 0, 0, -20, -40,
+                -30, 0, 10, 15, 15, 10, 0, -30, -30, 5, 15, 20, 20, 15, 5, -30,
+                -30, 0, 15, 20, 20, 15, 0, -30, -30, 5, 10, 15, 15, 10, 5, -30,
+                -40, -20, 0, 5, 5, 0, -20, -40, -50, -40, -30, -30, -30, -30, -40, -50]
+BISHOP_TABLE = [-20, -10, -10, -10, -10, -10, -10, -20, -10, 0, 0, 0, 0, 0, 0, -10,
+                -10, 0, 5, 10, 10, 5, 0, -10, -10, 5, 5, 10, 10, 5, 5, -10,
+                -10, 0, 10, 10, 10, 10, 0, -10, -10, 10, 10, 10, 10, 10, 10, -10,
+                -10, 5, 0, 0, 0, 0, 5, -10, -20, -10, -10, -10, -10, -10, -10, -20]
+ROOK_TABLE = [0, 0, 0, 0, 0, 0, 0, 0, 5, 10, 10, 10, 10, 10, 10, 5, -5, 0, 0, 0, 0, 0, 0, -5,
+              -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5,
+              -5, 0, 0, 0, 0, 0, 0, -5, 0, 0, 0, 5, 5, 0, 0, 0]
+QUEEN_TABLE = [-20, -10, -10, -5, -5, -10, -10, -20, -10, 0, 0, 0, 0, 0, 0, -10,
+               -10, 0, 5, 5, 5, 5, 0, -10, -5, 0, 5, 5, 5, 5, 0, -5,
+               0, 0, 5, 5, 5, 5, 0, -5, -10, 5, 5, 5, 5, 5, 0, -10,
+               -10, 0, 5, 0, 0, 0, 0, -10, -20, -10, -10, -5, -5, -10, -10, -20]
+KING_TABLE = [-30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30,
+              -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30,
+              -20, -30, -30, -40, -40, -30, -30, -20, -10, -20, -20, -20, -20, -20, -20, -10,
+              20, 20, 0, 0, 0, 0, 20, 20, 20, 30, 10, 0, 0, 10, 30, 20]
+PIECE_TABLES = {chess.PAWN: PAWN_TABLE, chess.KNIGHT: KNIGHT_TABLE, chess.BISHOP: BISHOP_TABLE,
+                chess.ROOK: ROOK_TABLE, chess.QUEEN: QUEEN_TABLE, chess.KING: KING_TABLE}
+
+
+def evaluate(game):
+    b = game.board
+    if b.is_checkmate():
+        return -99999 if b.turn == chess.WHITE else 99999
+    if b.is_stalemate() or b.is_insufficient_material() or b.can_claim_draw():
+        return 0
+    score = 0.0
+    for sq in chess.scan_forward(b.occupied):
+        piece = b.piece_at(sq)
+        white = piece.color == chess.WHITE
+        idx = sq if white else chess.square_mirror(sq)
+        total = PIECE_TABLES[piece.piece_type][idx] + PIECE_VALUES[piece.piece_type]
+        score += total if white else -total
+    mobility = 2 * b.legal_moves.count()
+    return score + (mobility if b.turn == chess.WHITE else -mobility)
+
+
+def order_moves(board, moves):
+    def score(move):
+        s = 0
+        if board.is_capture(move):
+            s += 10
+        if move.promotion:
+            s += 9
+        if board.gives_check(move):
+            s += 5
+        return -s
+    return sorted(moves, key=score)
+
+
+def minimax(game, depth, alpha, beta, maximizing):
+    if depth == 0 or game.board.is_game_over():
+        return evaluate(game)
+    best = -float("inf") if maximizing else float("inf")
+    for move in order_moves(game.board, game.allowed_moves()):
+        game.push(move)
+        val = minimax(game, depth - 1, alpha, beta, not maximizing)
+        game.pop()
+        if maximizing:
+            best = max(best, val)
+            alpha = max(alpha, best)
+        else:
+            best = min(best, val)
+            beta = min(beta, best)
+        if beta <= alpha:
+            break
+    return best
+
+
+def choose_computer_move(game, depth, randomness=0.0):
+    moves = game.allowed_moves()
+    if not moves:
+        return None
+    maximizing = game.board.turn == chess.WHITE
+    best_move, best_val = None, (-float("inf") if maximizing else float("inf"))
+    scored = []
+    for move in order_moves(game.board, moves):
+        game.push(move)
+        val = minimax(game, depth - 1, -float("inf"), float("inf"), not maximizing)
+        game.pop()
+        scored.append((move, val))
+        if (maximizing and val > best_val) or (not maximizing and val < best_val):
+            best_val, best_move = val, move
+    if randomness > 0 and random.random() < randomness:
+        scored.sort(key=lambda x: x[1], reverse=maximizing)
+        return random.choice(scored[:max(1, len(scored) * 2 // 5)])[0]
+    return best_move
+
+
+DIFFICULTIES = {
+    "1": {"name": "Easy", "depth": 1, "randomness": 0.6},
+    "2": {"name": "Medium", "depth": 2, "randomness": 0.15},
+    "3": {"name": "Hard", "depth": 3, "randomness": 0.0},
+    "4": {"name": "Expert (slow)", "depth": 4, "randomness": 0.0},
+}
 
 
 def game_result(board):
@@ -145,11 +252,19 @@ class App:
         self.f_body = pygame.font.SysFont(pick, 16)
         self.f_small = pygame.font.SysFont(pick, 14)
         self._build_glyphs()
+        self.state = "menu"
+        self.diff_key, self.human = "2", chess.WHITE
+        self.game = None
         self.flip = False
         self.hover = None
+        self.ai_gen = 0
+        self.ai_result = None
+        self.thinking = False
         self.flash_msg = ("", 0, TEXT)
+        # per-game state (also needed while the menu is showing)
+        self.sel, self.targets = None, {}
+        self.log, self.anim, self.effects, self.promo = [], None, [], None
         self._make_buttons()
-        self.start_game()
 
     # ---- assets ------------------------------------------------------------
     def _build_glyphs(self):
@@ -189,16 +304,26 @@ class App:
                     surf, (int(surf.get_width() * 0.9), int(surf.get_height() * 0.9)))
 
     def _make_buttons(self):
+        self.menu_diff = [Button((60, 150 + i * 54, 380, 44), d["name"], k)
+                          for i, (k, d) in enumerate(DIFFICULTIES.items())]
+        self.menu_side = [Button((60, 420, 184, 44), "White", chess.WHITE),
+                          Button((256, 420, 184, 44), "Black", chess.BLACK)]
+        self.menu_start = Button((60, 500, 380, 56), "Start game")
         self.btn_undo = Button((662, 604, 100, 36), "Undo (U)")
         self.btn_flip = Button((772, 604, 100, 36), "Flip (F)")
-        self.btn_new = Button((882, 604, 100, 36), "New (N)")
+        self.btn_menu = Button((882, 604, 100, 36), "Menu (M)")
 
     # ---- game flow -----------------------------------------------------------
     def start_game(self):
         self.game = Game()
+        self.flip = self.human == chess.BLACK
         self.sel, self.targets = None, {}
         self.log, self.anim, self.effects, self.promo = [], None, [], None
-        self.add_log("New game. White to move.", MUTED)
+        self.ai_gen += 1
+        self.ai_result, self.thinking = None, False
+        self.state = "play"
+        d = DIFFICULTIES[self.diff_key]["name"]
+        self.add_log(f"New game vs computer ({d}). You are {COLOR_NAMES[self.human]}.", MUTED)
 
     @property
     def over(self):
@@ -224,10 +349,9 @@ class App:
     def deselect(self):
         self.sel, self.targets = None, {}
 
-    def play_move(self, move):
+    def play_move(self, move, who="You"):
         g, b = self.game, self.game.board
         text = describe(b, move)
-        who = COLOR_NAMES[b.turn]
         piece = b.piece_at(move.from_square)
         g.push(move, log=True)
         self.after_move(who, text, move, piece)
@@ -237,7 +361,7 @@ class App:
         g = self.game
         now = time.time()
         self.anim = {"from": move.from_square, "to": move.to_square, "piece": piece, "t0": now, "dur": 0.22}
-        col = (200, 220, 255) if who == "White" else (255, 205, 160)
+        col = (200, 220, 255) if who == "You" else (255, 205, 160)
         self.add_log(f"{who}: {text}", col)
         if g.last.get("cap_sq") is not None:
             self.effects.append({"sq": g.last["cap_sq"], "color": (230, 70, 70), "t0": now, "big": True})
@@ -245,19 +369,43 @@ class App:
             self.flash("Check!", (255, 120, 100), 1.8)
 
     def undo(self):
-        if not self.game.board.move_stack:
+        if self.thinking or not self.game.board.move_stack:
             return
         self.game.pop()
+        while self.game.board.move_stack and self.game.board.turn != self.human:
+            self.game.pop()
         self.deselect()
         self.promo, self.anim = None, None
         self.add_log("Move taken back.", MUTED)
 
-    # ---- per-frame update ----------------------------------------
+    # ---- AI thread -------------------------------------------------------------
     def update(self):
         now = time.time()
         self.effects = [e for e in self.effects if now - e["t0"] < 0.9]
         if self.anim and now - self.anim["t0"] > self.anim["dur"]:
             self.anim = None
+        if self.state != "play" or self.over:
+            return
+        if self.game.board.turn != self.human:
+            if not self.thinking and self.ai_result is None:
+                self.start_ai()
+            elif self.ai_result is not None and self.anim is None:
+                mv, self.ai_result, self.thinking = self.ai_result, None, False
+                if mv != "none" and mv in self.game.allowed_moves():
+                    self.play_move(mv, "Computer")
+
+    def start_ai(self):
+        self.thinking = True
+        self.ai_result = None
+        g = self.game.copy()
+        gen = self.ai_gen
+        d = DIFFICULTIES[self.diff_key]
+
+        def work():
+            mv = choose_computer_move(g, d["depth"], d["randomness"])
+            if gen == self.ai_gen:
+                self.ai_result = mv if mv is not None else "none"
+        threading.Thread(target=work, daemon=True).start()
 
     # ---- coordinates -----------------------------------------------------------
     def sq_at(self, pos):
@@ -274,13 +422,24 @@ class App:
 
     # ---- input -------------------------------------------------------------------
     def on_click(self, pos):
+        if self.state == "menu":
+            for b in self.menu_diff:
+                if b.hit(pos):
+                    self.diff_key = b.key
+            for b in self.menu_side:
+                if b.hit(pos):
+                    self.human = b.key
+            if self.menu_start.hit(pos):
+                self.start_game()
+            return
         if self.btn_undo.hit(pos):
             return self.undo()
         if self.btn_flip.hit(pos):
             self.flip = not self.flip
             return
-        if self.btn_new.hit(pos):
-            self.start_game()
+        if self.btn_menu.hit(pos):
+            self.ai_gen += 1
+            self.state = "menu"
             return
         if self.promo:
             self.click_promo(pos)
@@ -291,7 +450,7 @@ class App:
 
     def click_square(self, sq):
         b = self.game.board
-        if self.over or self.anim:
+        if self.thinking or self.over or b.turn != self.human or self.anim:
             return
         if self.sel is not None and sq in self.targets:
             mvs = self.targets[sq]
@@ -301,7 +460,7 @@ class App:
                 self.play_move(mvs[0])
             return
         piece = b.piece_at(sq)
-        if piece and piece.color == b.turn:
+        if piece and piece.color == self.human:
             self.select(sq)
         else:
             self.deselect()
@@ -320,15 +479,28 @@ class App:
         self.promo = None
 
     def on_key(self, key):
+        if self.state == "menu":
+            if key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4):
+                self.diff_key = str(key - pygame.K_0)
+            elif key == pygame.K_w:
+                self.human = chess.WHITE
+            elif key == pygame.K_b:
+                self.human = chess.BLACK
+            elif key in (pygame.K_RETURN, pygame.K_SPACE):
+                self.start_game()
+            elif key == pygame.K_ESCAPE:
+                pygame.quit()
+                sys.exit()
+            return
         if key == pygame.K_u:
             self.undo()
         elif key == pygame.K_f:
             self.flip = not self.flip
         elif key == pygame.K_n:
             self.start_game()
-        elif key == pygame.K_ESCAPE:
-            pygame.quit()
-            sys.exit()
+        elif key in (pygame.K_m, pygame.K_ESCAPE):
+            self.ai_gen += 1
+            self.state = "menu"
 
     # ---- drawing helpers ---------------------------------------------------------
     def text(self, s, font, color, pos, anchor="topleft"):
@@ -341,13 +513,45 @@ class App:
     def draw(self):
         mouse = pygame.mouse.get_pos()
         self.screen.fill(BG)
-        self.draw_board()
-        self.draw_panel(mouse)
-        if self.promo:
-            self.draw_promo()
-        elif self.over:
-            self.draw_over()
+        if self.state == "menu":
+            self.draw_menu(mouse)
+        else:
+            self.draw_board()
+            self.draw_panel(mouse)
+            if self.promo:
+                self.draw_promo()
+            elif self.over:
+                self.draw_over()
         pygame.display.flip()
+
+    # ---- menu ----------------------------------------------------------------------
+    def draw_menu(self, mouse):
+        self.text("CHESS", self.f_title, GOLD, (60, 50))
+        self.text("Chess against the computer.", self.f_body, MUTED, (60, 96))
+        self.text("Difficulty", self.f_h, TEXT, (60, 122))
+        for b in self.menu_diff:
+            b.selected = b.key == self.diff_key
+            b.draw(self.screen, self.f_body, mouse)
+        self.text("Play as", self.f_h, TEXT, (60, 392))
+        for b in self.menu_side:
+            b.selected = b.key == self.human
+            b.draw(self.screen, self.f_body, mouse)
+        self.menu_start.selected = True
+        self.menu_start.draw(self.screen, self.f_h, mouse)
+        if not self.symbol_ok:
+            self.text("(no chess-symbol font found: showing letters)", self.f_small, MUTED, (60, 570))
+
+        x, y = 520, 50
+        pygame.draw.rect(self.screen, PANEL, (500, 36, 480, 590), border_radius=12)
+        self.text("How to play", self.f_h, TEXT, (x, y))
+        y += 38
+        for line in ("Click a piece, then click a highlighted square.",
+                     "Dots are quiet moves; red rings are captures.",
+                     "Pawns promote with a pop-up picker.",
+                     "U undo    F flip board    M menu    N new game",
+                     "Hover the board; the computer answers after your move."):
+            self.text(line, self.f_body, MUTED if "Hover" in line else TEXT, (x, y))
+            y += 34
 
     # ---- board -------------------------------------------------------------------------
     def draw_board(self):
@@ -429,7 +633,7 @@ class App:
         mouse = pygame.mouse.get_pos()
         for rect, mv in self.promo_rects():
             pygame.draw.rect(self.screen, (92, 88, 82) if rect.collidepoint(mouse) else PANEL2, rect, border_radius=10)
-            gl = self.glyph_big[(self.game.board.turn, mv.promotion)]
+            gl = self.glyph_big[(self.human, mv.promotion)]
             self.screen.blit(gl, gl.get_rect(center=rect.center))
 
     def draw_over(self):
@@ -437,7 +641,7 @@ class App:
         ov.fill((0, 0, 0, 175))
         self.screen.blit(ov, (BX, BY + 4 * SQ - 60))
         self.text(game_result(self.game.board), self.f_title, TEXT, (BX + 4 * SQ, BY + 4 * SQ - 18), "center")
-        self.text("N: new game    U: undo", self.f_body, MUTED, (BX + 4 * SQ, BY + 4 * SQ + 26), "center")
+        self.text("N: new game    U: undo    M: menu", self.f_body, MUTED, (BX + 4 * SQ, BY + 4 * SQ + 26), "center")
 
     # ---- side panel ----------------------------------------------------------------------
     def draw_panel(self, mouse):
@@ -446,7 +650,8 @@ class App:
         x0, pw = 662, 322
         pygame.draw.rect(s, PANEL, (x0 - 14, 12, pw + 28, H - 24), border_radius=12)
         self.text("CHESS", self.f_h, GOLD, (x0, 22))
-        self.text("two players", self.f_small, MUTED, (x0 + pw, 26), "topright")
+        d = DIFFICULTIES[self.diff_key]["name"]
+        self.text(f"vs Computer ({d})", self.f_small, MUTED, (x0 + pw, 26), "topright")
 
         # status
         now = time.time()
@@ -454,9 +659,10 @@ class App:
             status, scol = self.flash_msg[0], self.flash_msg[2]
         elif self.over:
             status, scol = game_result(b), GOLD
+        elif self.thinking or b.turn != self.human:
+            status, scol = "Computer is thinking" + "." * (int(now * 3) % 4), MUTED
         else:
-            who = COLOR_NAMES[b.turn]
-            status, scol = (f"{who} to move - CHECK!" if b.is_check() else f"{who} to move"), TEXT
+            status, scol = ("Your move - CHECK!" if b.is_check() else "Your move"), TEXT
         pygame.draw.rect(s, PANEL2, (x0, 52, pw, 34), border_radius=8)
         self.text(status, self.f_body, scol, (x0 + 12, 69), "midleft")
 
@@ -471,8 +677,8 @@ class App:
             self.text(ln, self.f_small, col, (x0, yy))
             yy += 16
 
-        for btn in (self.btn_undo, self.btn_flip, self.btn_new):
-            btn.enabled = not (btn is self.btn_undo and not b.move_stack)
+        for btn in (self.btn_undo, self.btn_flip, self.btn_menu):
+            btn.enabled = not (btn is self.btn_undo and (self.thinking or not b.move_stack))
             btn.draw(s, self.f_small, mouse)
 
     # ---- main loop -------------------------------------------------------------------------
@@ -484,7 +690,7 @@ class App:
                     sys.exit()
                 elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
                     self.on_click(e.pos)
-                elif e.type == pygame.MOUSEMOTION:
+                elif e.type == pygame.MOUSEMOTION and self.state == "play":
                     self.hover = self.sq_at(e.pos)
                 elif e.type == pygame.KEYDOWN:
                     self.on_key(e.key)

@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
-Chess (GUI) vs Computer
-=======================
+Morale Chess (GUI)  -  chess vs the computer, where every piece has a morale meter
+=================================================================================
 Requirements:   pip install pygame python-chess
 Run:            python morale_chess_gui.py
 
 Mouse:  click a piece, then click a highlighted square.
 Keys:   U undo   F flip board   M menu   N new game   ESC menu / quit
+
+MORALE (0-100, starts at 50; shown as the bar under each piece)
+    Capture: attacker +15, friends near the capture +4.  Losing a piece: friends within
+    2 squares -6, whole army -3/-3/-5/-10 for a knight/bishop/rook/queen.
 """
 
 import random
@@ -30,41 +34,132 @@ except ImportError:
 # ENGINE: morale model, power-ups, evaluation, search
 # ==========================================================================
 
+START_MORALE = 50
+INSPIRED_AT = 80
+SHAKEN_BELOW = 30
+BROKEN_BELOW = 10
+
+CAPTURE_SHOCK = {chess.PAWN: 0, chess.KNIGHT: 3, chess.BISHOP: 3,
+                 chess.ROOK: 5, chess.QUEEN: 10, chess.KING: 0}
 PIECE_NAMES = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop",
                chess.ROOK: "rook", chess.QUEEN: "queen", chess.KING: "king"}
 COLOR_NAMES = {chess.WHITE: "White", chess.BLACK: "Black"}
 
 
-class Game:
-    """A chess.Board wrapper offering the push/pop/copy interface the AI and GUI use."""
+def tier_of(morale):
+    if morale >= INSPIRED_AT:
+        return "Inspired"
+    if morale >= SHAKEN_BELOW:
+        return "Steady"
+    if morale >= BROKEN_BELOW:
+        return "Shaken"
+    return "Broken"
+
+
+class MoraleGame:
+    """A chess.Board plus a morale value for every piece."""
 
     def __init__(self, fen=None):
         self.board = chess.Board(fen) if fen else chess.Board()
+        self.morale = {sq: START_MORALE for sq in chess.scan_forward(self.board.occupied)}
+        self.stack = []
+        self.events = []
         self.changes = []
         self.last = {}
 
     def copy(self):
-        g = Game.__new__(Game)
+        g = MoraleGame.__new__(MoraleGame)
         g.board = self.board.copy()
-        g.changes, g.last = [], {}
+        g.morale = dict(self.morale)
+        g.stack = list(self.stack)
+        g.events, g.changes, g.last = [], [], {}
         return g
 
+    # ---- moves ------------------------------------------------------------
     def allowed_moves(self):
         return list(self.board.legal_moves)
 
+    # ---- making and unmaking moves ----------------------------------------
     def push(self, move, log=False):
         b = self.board
-        cap_sq = None
-        if b.is_capture(move):
-            if b.is_en_passant(move):
-                cap_sq = move.to_square - 8 if b.turn == chess.WHITE else move.to_square + 8
-            else:
-                cap_sq = move.to_square
+        us, them = b.turn, not b.turn
+        frm, to = move.from_square, move.to_square
+        ptype = b.piece_type_at(frm)
+        is_capture = b.is_capture(move)
+        cap_sq = captured_type = None
+        if is_capture:
+            cap_sq = (to - 8 if us == chess.WHITE else to + 8) if b.is_en_passant(move) else to
+            captured_type = b.piece_type_at(cap_sq)
+        castling = b.is_castling(move)
+        rook_from = rook_to = None
+        if castling:
+            rank = chess.square_rank(frm)
+            kingside = chess.square_file(to) > chess.square_file(frm)
+            rook_from = chess.square(7 if kingside else 0, rank)
+            rook_to = chess.square(5 if kingside else 3, rank)
+
         b.push(move)
-        self.last = {"cap_sq": cap_sq, "to": move.to_square}
+
+        self.stack.append(self.morale)
+        m = dict(self.morale)
+        self.morale = m
+        if cap_sq is not None:
+            m.pop(cap_sq, None)
+        m[to] = m.pop(frm)
+        if castling:
+            m[rook_to] = m.pop(rook_from)
+        base = dict(m) if log else None
+        ev = [] if log else None
+
+        def bump(sq, delta):
+            m[sq] = max(0, min(100, m[sq] + delta))
+
+        def squares(color):
+            return list(chess.scan_forward(b.occupied_co[color]))
+
+        who = f"{COLOR_NAMES[us]} {PIECE_NAMES[ptype]}"
+
+        if is_capture:
+            bump(to, 15)
+            if log:
+                ev.append(f"{who} is emboldened by the kill (+15).")
+            victims = squares(them)
+            near = 0
+            for sq in victims:
+                if chess.square_distance(sq, cap_sq) <= 2:
+                    bump(sq, -6)
+                    near += 1
+            shock = CAPTURE_SHOCK[captured_type]
+            if shock:
+                for sq in victims:
+                    bump(sq, -shock)
+            for sq in squares(us):
+                if sq != to and chess.square_distance(sq, to) <= 2:
+                    bump(sq, 4)
+            if log:
+                if near:
+                    ev.append(f"{near} nearby {COLOR_NAMES[them]} piece(s) are rattled (-6).")
+                if shock:
+                    ev.append(f"The {COLOR_NAMES[them]} army reels from losing a "
+                              f"{PIECE_NAMES[captured_type]} (-{shock}).")
+
+        if log:
+            changes = []
+            for sq, old in base.items():
+                pt = b.piece_type_at(sq)
+                if pt is None or pt == chess.KING or sq not in m:
+                    continue
+                if tier_of(old) != tier_of(m[sq]):
+                    changes.append((sq, tier_of(old), tier_of(m[sq])))
+                    ev.append(f"{COLOR_NAMES[b.color_at(sq)]} {PIECE_NAMES[pt]} on "
+                              f"{chess.square_name(sq)}: {tier_of(old)} -> {tier_of(m[sq])}")
+            self.events = ev
+            self.changes = changes
+            self.last = {"cap_sq": cap_sq, "to": to}
 
     def pop(self):
         self.board.pop()
+        self.morale = self.stack.pop()
 
 
 def describe(board, move):
@@ -73,6 +168,8 @@ def describe(board, move):
 
 PIECE_VALUES = {chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
                 chess.ROOK: 500, chess.QUEEN: 900, chess.KING: 0}
+TIER_MULT = {"Inspired": 1.10, "Steady": 1.0, "Shaken": 0.90, "Broken": 0.70}
+
 PAWN_TABLE = [0, 0, 0, 0, 0, 0, 0, 0, 50, 50, 50, 50, 50, 50, 50, 50, 10, 10, 20, 30, 30, 20, 10, 10,
               5, 5, 10, 25, 25, 10, 5, 5, 0, 0, 0, 20, 20, 0, 0, 0, 5, -5, -10, 0, 0, -10, -5, 5,
               5, 10, 10, -20, -20, 10, 10, 5, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -110,7 +207,10 @@ def evaluate(game):
         piece = b.piece_at(sq)
         white = piece.color == chess.WHITE
         idx = sq if white else chess.square_mirror(sq)
-        total = PIECE_TABLES[piece.piece_type][idx] + PIECE_VALUES[piece.piece_type]
+        total = PIECE_TABLES[piece.piece_type][idx]
+        if piece.piece_type != chess.KING:
+            mo = game.morale[sq]
+            total += PIECE_VALUES[piece.piece_type] * TIER_MULT[tier_of(mo)] + (mo - 50) * 0.4
         score += total if white else -total
     mobility = 2 * b.legal_moves.count()
     return score + (mobility if b.turn == chess.WHITE else -mobility)
@@ -200,6 +300,8 @@ BG, PANEL, PANEL2 = (36, 34, 31), (48, 45, 42), (60, 57, 53)
 TEXT, MUTED = (236, 233, 227), (160, 155, 147)
 GOLD = (245, 196, 60)
 LIGHT_SQ, DARK_SQ = (240, 217, 181), (181, 136, 99)
+TIER_COLOR = {"Inspired": GOLD, "Steady": (112, 188, 112),
+              "Shaken": (240, 150, 40), "Broken": (216, 62, 62)}
 GLYPH_CHARS = {chess.KING: "\u265A", chess.QUEEN: "\u265B", chess.ROOK: "\u265C",
                chess.BISHOP: "\u265D", chess.KNIGHT: "\u265E", chess.PAWN: "\u265F"}
 SYMBOL_FONT_NAMES = ["segoeuisymbol", "applesymbols", "dejavusans", "dejavusansmono",
@@ -243,7 +345,7 @@ class Button:
 class App:
     def __init__(self):
         pygame.init()
-        pygame.display.set_caption("Chess")
+        pygame.display.set_caption("Morale Chess")
         self.screen = pygame.display.set_mode((W, H))
         self.clock = pygame.time.Clock()
         pick = "segoeui,helveticaneue,arial,dejavusans,sans"
@@ -315,7 +417,7 @@ class App:
 
     # ---- game flow -----------------------------------------------------------
     def start_game(self):
-        self.game = Game()
+        self.game = MoraleGame()
         self.flip = self.human == chess.BLACK
         self.sel, self.targets = None, {}
         self.log, self.anim, self.effects, self.promo = [], None, [], None
@@ -526,8 +628,8 @@ class App:
 
     # ---- menu ----------------------------------------------------------------------
     def draw_menu(self, mouse):
-        self.text("CHESS", self.f_title, GOLD, (60, 50))
-        self.text("Chess against the computer.", self.f_body, MUTED, (60, 96))
+        self.text("MORALE CHESS", self.f_title, GOLD, (60, 50))
+        self.text("Every piece has a morale meter (the bar under it).", self.f_body, MUTED, (60, 96))
         self.text("Difficulty", self.f_h, TEXT, (60, 122))
         for b in self.menu_diff:
             b.selected = b.key == self.diff_key
@@ -548,9 +650,9 @@ class App:
         for line in ("Click a piece, then click a highlighted square.",
                      "Dots are quiet moves; red rings are captures.",
                      "Pawns promote with a pop-up picker.",
-                     "U undo    F flip board    M menu    N new game",
-                     "Hover the board; the computer answers after your move."):
-            self.text(line, self.f_body, MUTED if "Hover" in line else TEXT, (x, y))
+                     "The bar under each piece is its morale.",
+                     "U undo    F flip board    M menu    N new game"):
+            self.text(line, self.f_body, TEXT, (x, y))
             y += 34
 
     # ---- board -------------------------------------------------------------------------
@@ -619,11 +721,17 @@ class App:
             s.blit(ring, (x - 20, y - 20))
 
     def draw_piece(self, sq, x, y, t):
-        piece = self.game.board.piece_at(sq)
+        s, g = self.screen, self.game
+        piece = g.board.piece_at(sq)
         if piece is None:
             return
+        mo = g.morale[sq]
         glyph = self.glyphs[(piece.color, piece.piece_type)]
-        self.screen.blit(glyph, glyph.get_rect(center=(x + SQ / 2, y + SQ / 2 - 3)))
+        s.blit(glyph, glyph.get_rect(center=(x + SQ / 2, y + SQ / 2 - 3)))
+        # morale bar
+        bx, by, bw = x + 10, y + SQ - 9, SQ - 20
+        pygame.draw.rect(s, (30, 28, 26), (bx, by, bw, 5), border_radius=2)
+        pygame.draw.rect(s, TIER_COLOR[tier_of(mo)], (bx, by, max(2, int(bw * mo / 100)), 5), border_radius=2)
 
     def draw_promo(self):
         ov = pygame.Surface((8 * SQ, 8 * SQ), pygame.SRCALPHA)
@@ -649,7 +757,7 @@ class App:
         b = g.board
         x0, pw = 662, 322
         pygame.draw.rect(s, PANEL, (x0 - 14, 12, pw + 28, H - 24), border_radius=12)
-        self.text("CHESS", self.f_h, GOLD, (x0, 22))
+        self.text("MORALE CHESS", self.f_h, GOLD, (x0, 22))
         d = DIFFICULTIES[self.diff_key]["name"]
         self.text(f"vs Computer ({d})", self.f_small, MUTED, (x0 + pw, 26), "topright")
 
